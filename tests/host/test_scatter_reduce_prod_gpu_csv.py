@@ -90,6 +90,38 @@ class GpuCsvBomTest(unittest.TestCase):
         load_gpu_extra = vars(self.memory)["_load_gpu_extra"]
         self.assertEqual(load_gpu_extra(self.csv_path), {200: 2048, 201: 8192})
 
+    def test_nonfinite_samples_and_overflowing_ratios(self):
+        import json
+
+        baseline = {(0, ""): {"gpu_kernel_us": 10, "gpu_event_us": 10}}
+        rec = {"npu_kernel_us": 1e-310, "npu_event_us": 1e-310,
+               "kernel_samples_us": [1, float("nan")], "event_samples_us": [float("inf")]}
+        format_case_item = vars(self.bench)["_format_case_item"]
+        item = format_case_item(rec, baseline)
+        json.dumps(item, allow_nan=False)
+        self.assertTrue(item["pass"])
+        self.assertGreater(item["kernel_ratio"], 1)
+        json.dumps(item["kernel_ratio"] * 2, allow_nan=False)
+        self.assertIsNone(item["event_ratio"])
+        self.assertEqual(item["kernel_samples_us"], [1, None])
+        self.assertEqual(item["event_samples_us"], [None])
+
+    def test_optional_event_times_are_json_safe(self):
+        import json
+
+        baseline = {(0, ""): {"gpu_kernel_us": 5, "gpu_event_us": 4}}
+        format_case_item = vars(self.bench)["_format_case_item"]
+        item = format_case_item({"npu_kernel_us": 10}, baseline)
+        json.dumps(item, allow_nan=False)
+        self.assertIsNone(item["npu_event_us"])
+        self.assertIsNone(item["event_ratio"])
+        self.assertTrue(item["pass"])
+        rec = {"npu_kernel_us": 10, "npu_event_us": 2}
+        self.assertEqual(format_case_item(rec, baseline)["event_ratio"], 2)
+        baseline[(0, "")]["gpu_kernel_us"] = float("inf")
+        with self.assertRaises(ValueError):
+            format_case_item(rec, baseline)
+
     def test_gpu_baseline_with_bom(self):
         self.check_gpu_baseline("utf-8-sig")
 

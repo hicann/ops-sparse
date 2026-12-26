@@ -260,6 +260,10 @@ def run_batch(mods, batch_rows, cfg, trace_path: Path):
     return _aggregate_batch_results(meta, per_lbl, per_lbl_names, event_samples)
 
 
+def _json_timing(value):
+    return value if math.isfinite(value) else None
+
+
 def _format_case_item(rec, gpu_base):
     ci = rec.get("case_index", 0)
     phase = rec.get("phase", "")
@@ -269,8 +273,15 @@ def _format_case_item(rec, gpu_base):
     gpu_k = g.get("gpu_kernel_us", 0.0)
     npu_e = rec.get("npu_event_us", math.nan)
     gpu_e = g.get("gpu_event_us", 0.0)
+    if not math.isfinite(gpu_k) or not math.isfinite(gpu_e):
+        raise ValueError(f"Non-finite GPU timing for case {ci}, phase {phase}")
     ratio = gpu_k / npu_k if (math.isfinite(npu_k) and npu_k > 0) else 0.0
-    event_ratio = gpu_e / npu_e if (math.isfinite(npu_e) and npu_e > 0) else math.nan
+    event_ratio = gpu_e / npu_e if (math.isfinite(npu_e) and npu_e > 0) else None
+    if not math.isfinite(ratio):
+        # Leave room for statistics.median to add the two middle samples.
+        ratio = sys.float_info.max / 2 if ratio > 0 else 0.0
+    if event_ratio is not None and not math.isfinite(event_ratio):
+        event_ratio = None
     passed = ratio >= 0.3
     return {
         "case_index": ci,
@@ -288,13 +299,13 @@ def _format_case_item(rec, gpu_base):
         "self_shape": spec.get("self_shape", []),
         "index_shape": spec.get("index_shape", []),
         "gpu_kernel_us": gpu_k,
-        "npu_kernel_us": npu_k,
+        "npu_kernel_us": _json_timing(npu_k),
         "kernel_ratio": ratio,
         "gpu_event_us": gpu_e,
-        "npu_event_us": npu_e,
+        "npu_event_us": _json_timing(npu_e),
         "event_ratio": event_ratio,
-        "kernel_samples_us": rec.get("kernel_samples_us", []),
-        "event_samples_us": rec.get("event_samples_us", []),
+        "kernel_samples_us": [_json_timing(x) for x in rec.get("kernel_samples_us", [])],
+        "event_samples_us": [_json_timing(x) for x in rec.get("event_samples_us", [])],
         "kernel_count": rec.get("kernel_count", 0),
         "kernels": rec.get("kernels", []),
         "valid_samples": rec.get("valid_samples", 0),
@@ -337,7 +348,7 @@ def _log_summary_and_failures(summary, fails):
             row.get("case_index", 0), row.get("phase", ""), row.get("dtype", ""),
             row.get("dim", 0), row.get("pattern", ""), row.get("self_shape"),
             row.get("index_shape"), row.get("gpu_kernel_us", 0.0),
-            row.get("npu_kernel_us", 0.0), row.get("kernel_ratio", 0.0), row.get("kernels"),
+            row.get("npu_kernel_us") or 0.0, row.get("kernel_ratio", 0.0), row.get("kernels"),
         )
 
 
@@ -352,7 +363,7 @@ def _record_batch_results(recs, gpu_base, out_rows, fails):
             "c%03d %-8s %-8s dim=%s %-10s gpu=%10.2f npu=%10.2f ratio=%7.3fx [%s] k=%d",
             item.get("case_index", 0), item.get("phase", ""), item.get("dtype", ""),
             item.get("dim", 0), item.get("entry", ""), item.get("gpu_kernel_us", 0.0),
-            item.get("npu_kernel_us", 0.0), item.get("kernel_ratio", 0.0), mark, item.get("kernel_count", 0),
+            item.get("npu_kernel_us") or 0.0, item.get("kernel_ratio", 0.0), mark, item.get("kernel_count", 0),
         )
 
 
@@ -401,7 +412,7 @@ def main():
         "rows": out_rows,
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    args.output.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     _log_summary_and_failures(summary, fails)
     raise SystemExit(0 if not fails else 1)
 
