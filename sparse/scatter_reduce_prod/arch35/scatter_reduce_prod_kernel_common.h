@@ -47,48 +47,38 @@ struct GridThreadInfo {
     uint64_t gridStride;
 };
 
-// Hit state keeps the valid bit and a saturated count of zero factors.
-// 0 means no element, 1 means valid with no zero, 3 means one zero, and
-// 5 means at least two zeros.  The latter lets backward paths avoid Inf*0.
+constexpr uint8_t kSrcHit = 1U;
+constexpr uint8_t kSrcZero = 2U;
+constexpr uint8_t kSrcMultiZero = 4U;
+constexpr uint8_t kSrcNonFinite = 8U;
+constexpr uint8_t kScaleZero = 16U;
+constexpr uint8_t kScaleNonFinite = 32U;
 template <int32_t DtypeId>
-__simt_callee__ inline uint8_t UpdateHitState(
-    uint8_t state, typename ProdTraits<DtypeId>::AccT value)
+__simt_callee__ inline bool IsZeroFactor(typename ProdTraits<DtypeId>::AccT value)
 {
-    if (state == 0U) {
-        state = 1U;
-    }
-    bool isZero = (value == static_cast<typename ProdTraits<DtypeId>::AccT>(0));
-    if constexpr (DtypeId == kDtypeFp64) {
-        isZero = (value & 0x7FFFFFFFFFFFFFFFULL) == 0ULL;
-    }
-    if (isZero) {
-        uint8_t zeroCount = static_cast<uint8_t>(state >> 1U);
-        if (zeroCount < 2U) {
-            ++zeroCount;
-        }
-        state = static_cast<uint8_t>(1U | (zeroCount << 1U));
-    }
-    return state;
+    if constexpr (DtypeId == kDtypeFp64) return soft_f64::IsZero(value);
+    return (__float_as_uint(value) & 0x7FFFFFFFU) == 0U;
 }
-
-__simt_callee__ inline bool HasMultipleZeros(uint8_t state)
+template <int32_t DtypeId>
+__simt_callee__ inline bool IsNonFiniteFactor(typename ProdTraits<DtypeId>::AccT value)
 {
-    return (state >> 1U) >= 2U;
+    if constexpr (DtypeId == kDtypeFp64) return (value & ~soft_f64::kSign) >= soft_f64::kInfinity;
+    return (__float_as_uint(value) & 0x7FFFFFFFU) >= 0x7F800000U;
 }
-
-__simt_callee__ inline bool HasAnyZeros(uint8_t state)
-{
-    return (state >> 1U) != 0U;
-}
-
 __simt_callee__ inline uint8_t MergeHitState(uint8_t lhs, uint8_t rhs)
 {
-    const uint8_t zeroCount = static_cast<uint8_t>(((lhs >> 1U) + (rhs >> 1U)) > 2U
-                                                       ? 2U
-                                                       : ((lhs >> 1U) + (rhs >> 1U)));
-    return static_cast<uint8_t>(((lhs | rhs) & 1U) | (zeroCount << 1U));
+    return lhs | rhs | ((lhs & rhs & kSrcZero) << 1U);
 }
-
+__simt_callee__ inline bool HasAnyZero(uint8_t state)
+{
+    return (state & kSrcZero) != 0U;
+}
+template <int32_t DtypeId>
+__simt_callee__ inline uint8_t UpdateHitState(uint8_t state, typename ProdTraits<DtypeId>::AccT value)
+{
+    return MergeHitState(state, static_cast<uint8_t>(kSrcHit | (IsZeroFactor<DtypeId>(value) ? kSrcZero : 0U) |
+        (IsNonFiniteFactor<DtypeId>(value) ? kSrcNonFinite : 0U)));
+}
 __simt_callee__ inline GridThreadInfo GetGridThreadInfo()
 {
     const uint32_t localTid = static_cast<uint32_t>(threadIdx.x);
@@ -170,7 +160,7 @@ __simt_callee__ inline void UpdateUbSlot(
     if (bucket >= 0 && bucket < mLen) {
         const uint64_t sl = static_cast<uint64_t>(bucket) * slotStride + laneId;
         accPool[sl] = ProdTraits<DtypeId>::Mul(accPool[sl], val);
-        hitPool[sl] = UpdateHitState<DtypeId>(hitPool[sl], val);
+        hitPool[sl] = kSrcHit;
     }
 }
 

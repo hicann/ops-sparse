@@ -617,7 +617,7 @@ void PlanGmStreaming(const PlanEnv &env, uint64_t wsOffset, ScatterReduceProdTil
         t.wsGmAccOffset = wsOffset;
         wsOffset = AlignUp64(wsOffset + idxBuckets * static_cast<uint64_t>(env.accBytes), kWorkspaceAlignBytes);
     }
-    const bool needHit = env.isBackward ? (env.needGradSelf && !env.includeSelf) : (!env.includeSelf || !canReuse);
+    const bool needHit = env.isBackward || !env.includeSelf || !canReuse;
     if (needHit) {
         t.wsGmHitOffset = wsOffset;
         wsOffset = AlignUp64(wsOffset + idxBuckets, kWorkspaceAlignBytes);

@@ -206,7 +206,7 @@ __simt_callee__ inline void FwdSplitKSliceGm(
         if (bucket >= 0 && bucket < mLen) {
             const int64_t gmOff = w.chunkBase + bucket * sLen + s;
             chunkProd[gmOff] = Tr::Mul(chunkProd[gmOff], val);
-            chunkHit[gmOff] = 1U;
+            chunkHit[gmOff] = kSrcHit;
         }
         idxPos += tPtr->idxDimStride;
         srcPos += tPtr->srcDimStride;
@@ -380,7 +380,7 @@ __simt_callee__ inline void UpdateFwdGmBucket(
         Tr::Store(dstPtr, Tr::Mul(Tr::Load(dstPtr), val));
     }
     if (gmHit != nullptr) {
-        gmHit[pos] = 1U;
+        gmHit[pos] = kSrcHit;
     }
 }
 

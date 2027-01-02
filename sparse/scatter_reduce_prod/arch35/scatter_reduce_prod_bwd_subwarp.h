@@ -99,7 +99,7 @@ __simt_callee__ inline void BwdSubWarpMergeLanes(
     __ubuf__ const ScatterReduceProdTilingData *tPtr,
     __ubuf__ typename ProdTraits<DtypeId>::AccT *ubProd,
     __ubuf__ typename ProdTraits<DtypeId>::AccT *ubSuff,
-    __ubuf__ const uint8_t *ubHit)
+    __ubuf__ uint8_t *ubHit)
 {
     using Tr = ProdTraits<DtypeId>;
     using AccT = typename Tr::AccT;
@@ -129,10 +129,11 @@ __simt_callee__ inline void BwdSubWarpMergeLanes(
         const AccT go = Tr::Load(gradOut + off.gradOutBase + m * tPtr->gradOutDimStride);
         if (needGS) {
             Tr::Store(gradSelf + off.gradSelfBase + m * tPtr->gradSelfDimStride,
-                      HasAnyZeros(hitState) ? Tr::Zero() : (incSelf ? Tr::Mul(go, suff) : Tr::Zero()));
+                      GradSelfValue<DtypeId>(hitState, incSelf, go, suff));
         }
         if (needGSrc) {
             AccT pref = incSelf ? Tr::Load(self + off.selfBase + m * tPtr->selfDimStride) : Tr::One();
+            ubHit[row] = hitState | ScaleState<DtypeId>(pref) | ScaleState<DtypeId>(go);
             for (uint32_t t = 0U; t < kSubWarpLanes; ++t) {
                 const uint64_t sl = row + t;
                 const AccT cp = ubProd[sl];
@@ -141,21 +142,6 @@ __simt_callee__ inline void BwdSubWarpMergeLanes(
             }
         }
     }
-}
-
-template <int32_t DtypeId>
-__simt_callee__ inline uint8_t BwdSubWarpBucketHit(
-    __ubuf__ const uint8_t *ubHit, int64_t bucket, int64_t mLen)
-{
-    if (bucket < 0 || bucket >= mLen) {
-        return 0U;
-    }
-    const uint64_t row = static_cast<uint64_t>(bucket) * kSubWarpLanes;
-    uint8_t hitState = 0U;
-    for (uint32_t t = 0U; t < kSubWarpLanes; ++t) {
-        hitState = MergeHitState(hitState, ubHit[row + t]);
-    }
-    return hitState;
 }
 
 template <int32_t DtypeId>
@@ -196,27 +182,27 @@ __simt_callee__ inline void BwdSubWarpRevSweep(
                                             prefixFp32Ws, flatSliceBase + k - 2, useFp32Ws);
         const AccT p3 = ReadPrefix<DtypeId>(gradSrc, off.gradSrcBase + (k - 3) * tPtr->gradSrcDimStride,
                                             prefixFp32Ws, flatSliceBase + k - 3, useFp32Ws);
-        BwdSplitKStage3StepDualUbWithHit<DtypeId>(gradSrc, off.gradSrcBase + k * tPtr->gradSrcDimStride,
+        BwdSplitKStage3StepDualUb<DtypeId>(gradSrc, off.gradSrcBase + k * tPtr->gradSrcDimStride,
                                                   b0, mLen, kSubWarpLanes, lane, v0, p0,
-                                                  BwdSubWarpBucketHit<DtypeId>(ubHit, b0, mLen), ubSuff, ubGoPref);
-        BwdSplitKStage3StepDualUbWithHit<DtypeId>(gradSrc, off.gradSrcBase + (k - 1) * tPtr->gradSrcDimStride,
+                                                  ubHit, kSubWarpLanes, ubSuff, ubGoPref);
+        BwdSplitKStage3StepDualUb<DtypeId>(gradSrc, off.gradSrcBase + (k - 1) * tPtr->gradSrcDimStride,
                                                   b1, mLen, kSubWarpLanes, lane, v1, p1,
-                                                  BwdSubWarpBucketHit<DtypeId>(ubHit, b1, mLen), ubSuff, ubGoPref);
-        BwdSplitKStage3StepDualUbWithHit<DtypeId>(gradSrc, off.gradSrcBase + (k - 2) * tPtr->gradSrcDimStride,
+                                                  ubHit, kSubWarpLanes, ubSuff, ubGoPref);
+        BwdSplitKStage3StepDualUb<DtypeId>(gradSrc, off.gradSrcBase + (k - 2) * tPtr->gradSrcDimStride,
                                                   b2, mLen, kSubWarpLanes, lane, v2, p2,
-                                                  BwdSubWarpBucketHit<DtypeId>(ubHit, b2, mLen), ubSuff, ubGoPref);
-        BwdSplitKStage3StepDualUbWithHit<DtypeId>(gradSrc, off.gradSrcBase + (k - 3) * tPtr->gradSrcDimStride,
+                                                  ubHit, kSubWarpLanes, ubSuff, ubGoPref);
+        BwdSplitKStage3StepDualUb<DtypeId>(gradSrc, off.gradSrcBase + (k - 3) * tPtr->gradSrcDimStride,
                                                   b3, mLen, kSubWarpLanes, lane, v3, p3,
-                                                  BwdSubWarpBucketHit<DtypeId>(ubHit, b3, mLen), ubSuff, ubGoPref);
+                                                  ubHit, kSubWarpLanes, ubSuff, ubGoPref);
     }
     for (; k >= kStart; --k) {
         const AccT pref = ReadPrefix<DtypeId>(gradSrc, off.gradSrcBase + k * tPtr->gradSrcDimStride,
                                               prefixFp32Ws, flatSliceBase + k, useFp32Ws);
         const int64_t bucket = idxPtr[off.idxBase + k];
-        BwdSplitKStage3StepDualUbWithHit<DtypeId>(gradSrc, off.gradSrcBase + k * tPtr->gradSrcDimStride,
+        BwdSplitKStage3StepDualUb<DtypeId>(gradSrc, off.gradSrcBase + k * tPtr->gradSrcDimStride,
                                                   bucket, mLen, kSubWarpLanes, lane,
                                                   Tr::Load(src + off.srcBase + k), pref,
-                                                  BwdSubWarpBucketHit<DtypeId>(ubHit, bucket, mLen), ubSuff, ubGoPref);
+                                                  ubHit, kSubWarpLanes, ubSuff, ubGoPref);
     }
 }
 

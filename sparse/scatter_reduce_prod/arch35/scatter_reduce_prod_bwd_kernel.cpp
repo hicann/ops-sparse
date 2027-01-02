@@ -169,7 +169,7 @@ __simt_callee__ inline void BwdSplitKStage2Bucket(
     __gm__ typename ProdTraits<DtypeId>::ElemT *gradSelf,
     __gm__ typename ProdTraits<DtypeId>::AccT *chunkProd,
     __gm__ typename ProdTraits<DtypeId>::AccT *chunkSuff,
-    __gm__ const uint8_t *chunkHit,
+    __gm__ uint8_t *chunkHit,
     const SliceOffsets &off,
     int64_t m,
     int64_t baseOff,
@@ -191,22 +191,21 @@ __simt_callee__ inline void BwdSplitKStage2Bucket(
             chunkSuff[gmOff] = runSuff;
         }
         runSuff = Tr::Mul(runSuff, cp);
-        if (needGS || needGSrc) {
-            anyHit = MergeHitState(anyHit, chunkHit[gmOff]);
-        }
+        anyHit = MergeHitState(anyHit, chunkHit[gmOff]);
     }
     const AccT go = Tr::Load(gradOut + off.gradOutBase + m * tPtr->gradOutDimStride);
     if (needGS) {
-        AccT gs = HasAnyZeros(anyHit) ? Tr::Zero()
-                                           : (incSelf ? Tr::Mul(go, runSuff) : ((anyHit != 0U) ? Tr::Zero() : go));
+        const AccT gs = GradSelfValue<DtypeId>(anyHit, incSelf, go, runSuff);
         Tr::Store(gradSelf + off.gradSelfBase + m * tPtr->gradSelfDimStride, gs);
     }
     if (needGSrc) {
         AccT runPref = incSelf ? Tr::Load(self + off.selfBase + m * tPtr->selfDimStride) : Tr::One();
+        // All chunk states have been consumed. Stage 3 shares the merged state in chunk zero.
+        chunkHit[baseOff] = anyHit | ScaleState<DtypeId>(runPref) | ScaleState<DtypeId>(go);
         for (uint32_t c = 0U; c < chunks; ++c) {
             const int64_t gmOff = static_cast<int64_t>(c) * chunkStride + baseOff;
             const AccT cp = chunkProd[gmOff];
-            chunkProd[gmOff] = HasMultipleZeros(anyHit) ? Tr::Zero() : Tr::Mul(go, runPref);
+            chunkProd[gmOff] = Tr::Mul(go, runPref);
             runPref = Tr::Mul(runPref, cp);
         }
     }
@@ -229,7 +228,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kMaxThreadsPerBlock) inline void BwdSpl
     auto *gradSelf = reinterpret_cast<__gm__ typename Tr::ElemT *>(gradSelfRaw);
     auto *chunkProd = reinterpret_cast<__gm__ typename Tr::AccT *>(wsRaw + tPtr->wsChunkProdOffset);
     auto *chunkSuff = reinterpret_cast<__gm__ typename Tr::AccT *>(wsRaw + tPtr->wsChunkSuffOffset);
-    const auto *chunkHit = wsRaw + tPtr->wsChunkHitOffset;
+    auto *chunkHit = wsRaw + tPtr->wsChunkHitOffset;
     const GridThreadInfo gt = GetGridThreadInfo();
     const int64_t total = mLen * sLen;
 
@@ -328,7 +327,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kMaxThreadsPerBlock) inline void BwdGmI
             Tr::Store(gradSelf + off.gradSelfBase + m * tPtr->gradSelfDimStride, initVal);
         }
         if (!fillOneOnly && gmHit != nullptr) {
-            gmHit[pos] = 0U;
+            gmHit[pos] = ScaleState<DtypeId>(initVal);
         }
     }
 }
@@ -414,7 +413,11 @@ __simt_callee__ inline void BwdGmRevStep(
     if (tPtr->needGradSrc != 0) {
         const AccT pref = ReadPrefix<DtypeId>(gradSrc, gsrcPos, prefixFp32Ws, flatPos, tPtr->useFp32PrefixWs != 0);
         const AccT go = Tr::Load(gradOut + off.gradOutBase + bucket * tPtr->gradOutDimStride);
-        Tr::Store(gradSrc + gsrcPos, Tr::Mul(go, Tr::Mul(pref, curSuff)));
+        AccT grad = Tr::Mul(go, Tr::Mul(pref, curSuff));
+        if (IsNanGradient<DtypeId>(grad) && ZeroGradSrc<DtypeId>(gmHit[pos] | ScaleState<DtypeId>(go), val)) {
+            grad = Tr::Zero();
+        }
+        Tr::Store(gradSrc + gsrcPos, grad);
     }
     const AccT nextSuff = Tr::Mul(curSuff, val);
     if (gmAcc != nullptr) {
@@ -422,7 +425,7 @@ __simt_callee__ inline void BwdGmRevStep(
     } else {
         Tr::Store(accPtr, nextSuff);
     }
-    if (tPtr->needGradSrc == 0 && gmHit != nullptr) {
+    if (tPtr->needGradSrc == 0) {
         gmHit[pos] = UpdateHitState<DtypeId>(gmHit[pos], val);
     }
 }
@@ -496,13 +499,14 @@ __simt_vf__ __aicore__ __launch_bounds__(kMaxThreadsPerBlock) inline void BwdGmF
         const int64_t pos = m * sLen + s;
         const typename Tr::AccT go = Tr::Load(gradOut + off.gradOutBase + m * tPtr->gradOutDimStride);
         auto *gsPtr = gradSelf + off.gradSelfBase + m * tPtr->gradSelfDimStride;
-        if (tPtr->includeSelf != 0) {
-            const typename Tr::AccT suff = (gmAcc != nullptr) ? gmAcc[pos] : Tr::Load(gsPtr);
-            Tr::Store(gsPtr, Tr::Mul(go, suff));
-        } else {
-            const uint8_t hit = (gmHit != nullptr) ? gmHit[pos] : 1U;
-            Tr::Store(gsPtr, (hit != 0U) ? Tr::Zero() : go);
+
+        const uint8_t hit = gmHit[pos];
+        if (tPtr->includeSelf == 0) {
+            Tr::Store(gsPtr, (hit & kSrcHit) ? Tr::Zero() : go);
+            continue;
         }
+        const typename Tr::AccT suff = (gmAcc != nullptr) ? gmAcc[pos] : Tr::Load(gsPtr);
+        Tr::Store(gsPtr, GradSelfValue<DtypeId>(hit, true, go, suff));
     }
 }
 

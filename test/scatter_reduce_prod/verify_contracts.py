@@ -160,26 +160,38 @@ def test_long_zero_suffix_backward():
               f"long zero suffix gradients inc={inc}")
 
 
-def test_single_zero_after_overflow_prefix_backward():
-    """Cover one zero after an overflowing prefix in the direct backward path."""
-    LOGGER.info("== 3c. Single zero after overflowing prefix ==")
-    for inc in (True, False):
-        self_cpu = torch.ones((1,), dtype=torch.float32, requires_grad=True)
-        src_cpu = torch.cat((torch.full((129,), 2.0), torch.zeros((1,)), torch.full((2,), 3.0)))
-        src_cpu.requires_grad_()
-        idx_cpu = torch.zeros((132,), dtype=torch.int64)
-        y_cpu = torch.scatter_reduce(self_cpu, 0, idx_cpu, src_cpu, reduce="prod", include_self=inc)
-        gs_cpu, gv_cpu = torch.autograd.grad(y_cpu, (self_cpu, src_cpu))
+def test_zero_self_after_overflow():
+    """The derivative of the zero self factor is 2**129, which overflows FP32."""
+    self_npu = torch.zeros((1,), dtype=torch.float32).npu().requires_grad_()
+    src_npu = torch.full((129,), 2.0, dtype=torch.float32).npu().requires_grad_()
+    idx = torch.zeros((129,), dtype=torch.int64).npu()
+    y = torch.scatter_reduce(self_npu, 0, idx, src_npu, reduce="prod", include_self=True)
+    gs, gv = torch.autograd.grad(y, (self_npu, src_npu))
+    check(y.item() == 0.0, "zero self keeps the forward product zero")
+    check(gs.item() == float("inf") and torch.equal(gv.cpu(), torch.zeros((129,), dtype=torch.float32)),
+          "zero self suppresses source gradients after overflow")
 
-        self_npu = self_cpu.detach().npu().requires_grad_()
-        src_npu = src_cpu.detach().npu().requires_grad_()
-        y_npu = torch.scatter_reduce(self_npu, 0, idx_cpu.npu(), src_npu, reduce="prod", include_self=inc)
-        gs_npu, gv_npu = torch.autograd.grad(y_npu, (self_npu, src_npu))
-        check(torch.isfinite(y_npu).all().item(), f"single zero overflow prefix forward inc={inc}")
-        check((~torch.isnan(gs_npu)).all().item() and (~torch.isnan(gv_npu)).all().item(),
-              f"single zero overflow prefix gradients are not NaN inc={inc}")
-        check(torch.equal(gs_npu.cpu(), gs_cpu) and torch.equal(gv_npu.cpu(), gv_cpu),
-              f"single zero overflow prefix gradients inc={inc}")
+
+def test_single_zero_after_overflow_prefix_backward():
+    """Check a finite control and an overflowing prefix in the direct backward path."""
+    LOGGER.info("== 3c. Single zero after a product prefix ==")
+    for count in (120, 129):
+        src = torch.tensor([2.0] * count + [0.0, 3.0, 3.0], dtype=torch.float32)
+        idx = torch.zeros_like(src, dtype=torch.int64)
+        # Only the zero factor's derivative excludes the zero. CPU autograd can
+        # propagate the forward NaN to other gradients after FP32 overflow.
+        expected = torch.zeros_like(src)
+        expected[count] = torch.tensor(9.0 * 2**count, dtype=torch.float32)
+        for inc in (True, False):
+            self_cpu = torch.ones((1,), dtype=torch.float32)
+            y_cpu = torch.scatter_reduce(self_cpu, 0, idx, src, reduce="prod", include_self=inc)
+            self_npu = self_cpu.npu().requires_grad_()
+            src_npu = src.npu().requires_grad_()
+            y = torch.scatter_reduce(self_npu, 0, idx.npu(), src_npu, reduce="prod", include_self=inc)
+            gs, gv = torch.autograd.grad(y, (self_npu, src_npu))
+            case = f"single zero prefix={count} inc={inc}"
+            check(torch.allclose(y.cpu(), y_cpu, rtol=0, atol=0, equal_nan=True), f"{case} forward")
+            check(gs.item() == 0.0 and torch.equal(gv.cpu(), expected), f"{case} gradients")
 
 
 def test_nonfinite_backward_classification():
@@ -400,6 +412,7 @@ def main():
     test_empty_source_with_nonzero_offset()
     test_zero_factor_and_partial_grad()
     test_long_zero_suffix_backward()
+    test_zero_self_after_overflow()
     test_single_zero_after_overflow_prefix_backward()
     nf_report = test_nonfinite_backward_classification()
     test_deterministic_and_autograd_contracts()

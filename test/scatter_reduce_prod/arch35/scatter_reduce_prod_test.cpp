@@ -186,20 +186,6 @@ protected:
         ASSERT_EQ(aclrtSynchronizeStream(stream_), ACL_SUCCESS);
     }
 
-    void CheckFp64SignedZeroForward(const ScopedDescr &selfD, const ScopedDescr &srcD,
-                                    const ScopedDescr &idxD, const ScopedDescr &outD,
-                                    ScopedDevBuf &dOut, std::vector<double> &hOut, int64_t mLen, int64_t sLen)
-    {
-        ASSERT_EQ(aclSparseScatterReduce_prod(handle_, selfD.ro(), 0, idxD.ro(), srcD.ro(), true, outD.mut()),
-                  ACL_SPARSE_STATUS_SUCCESS);
-        ASSERT_EQ(aclrtSynchronizeStream(stream_), ACL_SUCCESS);
-        dOut.Download(hOut);
-        EXPECT_EQ(hOut[0], 0.0);
-        EXPECT_TRUE(std::signbit(hOut[0]));
-        EXPECT_DOUBLE_EQ(hOut[1], 4.5);
-        EXPECT_DOUBLE_EQ(hOut[(mLen - 1) * sLen], 1.5);
-    }
-
     void CheckFp64SignedZeroBackward(const ScopedDescr &gradOutD, const ScopedDescr &selfD,
                                      const ScopedDescr &idxD, const ScopedDescr &srcD,
                                      const ScopedDescr &gradSelfD, const ScopedDescr &gradSrcD,
@@ -226,6 +212,81 @@ protected:
         // k=1 and k=8 both map to bucket 1, which has no zero factors.
         EXPECT_DOUBLE_EQ(hGradSrc[1 * sLen], 1.5);
         EXPECT_DOUBLE_EQ(hGradSrc[8 * sLen], 1.5);
+    }
+
+    void CheckLongZeroGradSrc(ScopedDevBuf &dGsrc, std::vector<float> &hGsrc,
+                              int64_t slices, int64_t kLen, int zeros, bool includeSelf, float self)
+    {
+        ASSERT_GT(kLen, 0);
+        dGsrc.Download(hGsrc);
+        const bool uniqueZero = zeros == 1 && (!includeSelf || self != 0.0F);
+        for (int64_t s = 0; s < slices; ++s) {
+            for (int64_t k = 0; k < kLen; ++k) {
+                const int64_t i = s * kLen + k;
+                const float expected = (uniqueZero && k == 0) ? std::numeric_limits<float>::infinity() : 0.0F;
+                ASSERT_EQ(hGsrc[i], expected) << "gradSrc " << i;
+            }
+        }
+    }
+
+    void CheckLongZeroGradSelf(ScopedDevBuf &dGs, std::vector<float> &hGs, int64_t slices, int64_t mLen)
+    {
+        dGs.Download(hGs);
+        for (int64_t s = 0; s < slices; ++s) {
+            EXPECT_EQ(hGs[s * mLen], 0.0F);
+            if (mLen > 1) {
+                EXPECT_EQ(hGs[s * mLen + 1], 1.0F);
+            }
+        }
+    }
+
+    void CheckLongZeroBackward(int64_t kLen, int64_t slices, int64_t mLen, int zeros, float self,
+                               bool includeSelf, bool needSelf, bool needSrc)
+    {
+        ASSERT_GT(kLen, 0);
+        SCOPED_TRACE(::testing::Message() << "K=" << kLen << " slices=" << slices << " M=" << mLen
+                     << " zeros=" << zeros << " self=" << self << " includeSelf=" << includeSelf);
+        std::vector<float> hSelf(slices * mLen, self), hGo(slices * mLen, 1.0F);
+        std::vector<float> hSrc(slices * kLen, 2.0F), hGs(slices * mLen, -1.0F), hGsrc(slices * kLen, -1.0F);
+        std::vector<int64_t> hIdx(slices * kLen, 0);
+        for (int64_t s = 0; s < slices; ++s) {
+            if (zeros > 0) {
+                hSrc[s * kLen] = -0.0F;
+            }
+            if (zeros == 2) {
+                hSrc[s * kLen + (s == 0 ? 1 : kLen - 1)] = 0.0F;
+            }
+        }
+        ScopedDevBuf dSelf, dSrc, dIdx, dGo, dGs, dGsrc, ws;
+        dSelf.Upload(hSelf);
+        dSrc.Upload(hSrc);
+        dIdx.Upload(hIdx);
+        dGo.Upload(hGo);
+        dGs.Upload(hGs);
+        dGsrc.Upload(hGsrc);
+        int64_t selfShape[] = {slices, mLen}, srcShape[] = {slices, kLen};
+        int64_t selfStride[] = {mLen, 1}, srcStride[] = {kLen, 1};
+        ScopedDescr selfD, srcD, idxD, goD, gsD, gsrcD;
+        selfD.Init(2, selfShape, selfStride, ACL_FLOAT, dSelf.get());
+        goD.Init(2, selfShape, selfStride, ACL_FLOAT, dGo.get());
+        gsD.Init(2, selfShape, selfStride, ACL_FLOAT, dGs.get());
+        srcD.Init(2, srcShape, srcStride, ACL_FLOAT, dSrc.get());
+        idxD.Init(2, srcShape, srcStride, ACL_INT64, dIdx.get());
+        gsrcD.Init(2, srcShape, srcStride, ACL_FLOAT, dGsrc.get());
+        size_t bytes = 0;
+        ASSERT_EQ(aclSparseScatterReduce_prod_backward_bufferSize(handle_, goD.ro(), selfD.ro(), 1, idxD.ro(),
+                      srcD.ro(), includeSelf, needSelf, needSrc, &bytes), ACL_SPARSE_STATUS_SUCCESS);
+        ws.Alloc(bytes);
+        ASSERT_EQ(aclSparseScatterReduce_prod_backward(handle_, goD.ro(), selfD.ro(), 1, idxD.ro(), srcD.ro(),
+                      includeSelf, needSelf ? gsD.mut() : nullptr, needSrc ? gsrcD.mut() : nullptr, ws.get(), bytes),
+                  ACL_SPARSE_STATUS_SUCCESS);
+        ASSERT_EQ(aclrtSynchronizeStream(stream_), ACL_SUCCESS);
+        if (needSelf) {
+            CheckLongZeroGradSelf(dGs, hGs, slices, mLen);
+        }
+        if (needSrc) {
+            CheckLongZeroGradSrc(dGsrc, hGsrc, slices, kLen, zeros, includeSelf, self);
+        }
     }
 
     aclrtStream stream_ = nullptr;
@@ -280,6 +341,27 @@ TEST_F(ScatterReduceProdTest, Fp32ForwardAndZeroFactorBackward)
     }
 }
 
+TEST_F(ScatterReduceProdTest, LongZeroFactorBackward)
+{
+    for (int64_t k : {129, 130, 131}) {
+        CheckLongZeroBackward(k, 1, 1, 2, 1.0F, true, true, true);
+    }
+    CheckLongZeroBackward(131, 1, 1, 1, 1.0F, true, true, true);
+    CheckLongZeroBackward(129, 1, 1, 1, 0.0F, true, true, true);
+    // A zero self factor must zero every source gradient even when the source
+    // product itself overflows. This covers include_self=true without a source zero.
+    CheckLongZeroBackward(129, 1, 1, 0, 0.0F, true, false, true);
+    CheckLongZeroBackward(131, 1, 2, 1, 0.0F, false, true, true);
+    // Split-K, contiguous sub-warps and GM streaming, including partial gradients.
+    CheckLongZeroBackward(1024, 2, 2, 2, 1.0F, true, true, true);
+    CheckLongZeroBackward(1024, 16, 2, 2, 1.0F, true, true, true);
+    CheckLongZeroBackward(1024, 16, 2, 1, 0.0F, true, true, true);
+    CheckLongZeroBackward(131, 1, 80000, 2, 1.0F, true, true, true);
+    CheckLongZeroBackward(131, 1, 80000, 1, 0.0F, true, false, true);
+    CheckLongZeroBackward(131, 1, 80000, 1, 1.0F, true, true, false);
+    CheckLongZeroBackward(131, 1, 80000, 1, 0.0F, false, true, true);
+}
+
 TEST_F(ScatterReduceProdTest, Fp64SignedZeroAndSplitK)
 {
     const int64_t kLen = 2048;
@@ -323,7 +405,14 @@ TEST_F(ScatterReduceProdTest, Fp64SignedZeroAndSplitK)
     gradSelfD.Init(2, selfShape, strides, ACL_DOUBLE, dGradSelf.get());
     gradSrcD.Init(2, srcShape, strides, ACL_DOUBLE, dGradSrc.get());
 
-    CheckFp64SignedZeroForward(selfD, srcD, idxD, outD, dOut, hOut, mLen, sLen);
+    ASSERT_EQ(aclSparseScatterReduce_prod(handle_, selfD.ro(), 0, idxD.ro(), srcD.ro(), true, outD.mut()),
+                  ACL_SPARSE_STATUS_SUCCESS);
+    ASSERT_EQ(aclrtSynchronizeStream(stream_), ACL_SUCCESS);
+    dOut.Download(hOut);
+    EXPECT_EQ(hOut[0], 0.0);
+    EXPECT_TRUE(std::signbit(hOut[0]));
+    EXPECT_DOUBLE_EQ(hOut[1], 4.5);
+    EXPECT_DOUBLE_EQ(hOut[(mLen - 1) * sLen], 1.5);
     CheckFp64SignedZeroBackward(gradOutD, selfD, idxD, srcD, gradSelfD, gradSrcD,
                                 dGradSelf, dGradSrc, hGradSelf, hGradSrc, sLen);
 }

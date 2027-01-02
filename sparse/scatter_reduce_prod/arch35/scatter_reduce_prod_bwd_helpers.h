@@ -17,6 +17,44 @@
 namespace scatter_reduce_prod {
 
 template <int32_t DtypeId>
+__simt_callee__ inline uint8_t ScaleState(typename ProdTraits<DtypeId>::AccT value)
+{
+    return (IsZeroFactor<DtypeId>(value) ? kScaleZero : 0U) |
+           (IsNonFiniteFactor<DtypeId>(value) ? kScaleNonFinite : 0U);
+}
+
+template <int32_t DtypeId>
+__simt_callee__ inline bool IsNanGradient(typename ProdTraits<DtypeId>::AccT value)
+{
+    if constexpr (DtypeId == kDtypeFp64) {
+        return (value & ~soft_f64::kSign) > soft_f64::kInfinity;
+    }
+    return (__float_as_uint(value) & 0x7FFFFFFFU) > 0x7F800000U;
+}
+
+template <int32_t DtypeId>
+__simt_callee__ inline bool ZeroGradSrc(uint8_t state, typename ProdTraits<DtypeId>::AccT value)
+{
+    return !(state & (kSrcNonFinite | kScaleNonFinite)) &&
+           ((state & (kScaleZero | kSrcMultiZero)) || ((state & kSrcZero) && !IsZeroFactor<DtypeId>(value)));
+}
+
+template <int32_t DtypeId>
+__simt_callee__ inline typename ProdTraits<DtypeId>::AccT GradSelfValue(
+    uint8_t state, bool incSelf, typename ProdTraits<DtypeId>::AccT go, typename ProdTraits<DtypeId>::AccT product)
+{
+    using Tr = ProdTraits<DtypeId>;
+    if (!(state & kSrcHit)) {
+        return go;
+    }
+    if (!incSelf || (!(state & kSrcNonFinite) && !IsNonFiniteFactor<DtypeId>(go) &&
+                     (HasAnyZero(state) || IsZeroFactor<DtypeId>(go)))) {
+        return Tr::Zero();
+    }
+    return Tr::Mul(go, product);
+}
+
+template <int32_t DtypeId>
 __simt_callee__ inline void WritePrefix(
     __gm__ typename ProdTraits<DtypeId>::ElemT *gradSrc,
     int64_t gradSrcOff,
@@ -76,10 +114,7 @@ __simt_callee__ inline void StoreGradSelfFromUb(
     for (int64_t m = 0; m < mLen; ++m) {
         const uint64_t sl = static_cast<uint64_t>(m) * tpb + localTid;
         const AccT go = Tr::Load(gradOut + off.gradOutBase + m * tPtr->gradOutDimStride);
-        AccT gs = go;
-        if (hitPool[sl] != 0U) {
-            gs = HasAnyZeros(hitPool[sl]) ? Tr::Zero() : (incSelf ? Tr::Mul(go, accPool[sl]) : Tr::Zero());
-        }
+        const AccT gs = GradSelfValue<DtypeId>(hitPool[sl], incSelf, go, accPool[sl]);
         Tr::Store(gradSelf + off.gradSelfBase + m * tPtr->gradSelfDimStride, gs);
     }
 }
@@ -131,7 +166,7 @@ __simt_callee__ inline void BwdUbDirectFwdPass(
     for (int64_t m = 0; m < mLen; ++m) {
         const uint64_t sl = static_cast<uint64_t>(m) * tpb + localTid;
         accPool[sl] = incSelf ? Tr::Load(self + off.selfBase + m * tPtr->selfDimStride) : Tr::One();
-        hitPool[sl] = 0U;
+        hitPool[sl] = ScaleState<DtypeId>(accPool[sl]);
     }
     int64_t idxPos = off.idxBase;
     int64_t srcPos = off.srcBase;
@@ -185,11 +220,11 @@ __simt_callee__ inline void BwdUbDirectRevPass(
             const uint64_t sl = static_cast<uint64_t>(bucket) * tpb + localTid;
             const AccT pref = ReadPrefix<DtypeId>(gradSrc, gsrcPos, prefixFp32Ws, flatSliceBase + k, useFp32Ws);
             const AccT go = Tr::Load(gradOut + off.gradOutBase + bucket * tPtr->gradOutDimStride);
-            const bool currentIsZero = HasAnyZeros(UpdateHitState<DtypeId>(0U, val));
-            const bool zeroGrad = HasMultipleZeros(hitPool[sl]) ||
-                                  (HasAnyZeros(hitPool[sl]) && !currentIsZero);
-            Tr::Store(gradSrc + gsrcPos, zeroGrad ? Tr::Zero()
-                                                  : Tr::Mul(go, Tr::Mul(pref, accPool[sl])));
+            AccT grad = Tr::Mul(go, Tr::Mul(pref, accPool[sl]));
+            if (IsNanGradient<DtypeId>(grad) && ZeroGradSrc<DtypeId>(hitPool[sl] | ScaleState<DtypeId>(go), val)) {
+                grad = Tr::Zero();
+            }
+            Tr::Store(gradSrc + gsrcPos, grad);
             accPool[sl] = Tr::Mul(accPool[sl], val);
         }
         idxPos -= tPtr->idxDimStride;
@@ -297,7 +332,7 @@ __simt_callee__ inline void BwdSplitKStage1SliceGm(
     }
 }
 
-template <int32_t DtypeId>
+template <int32_t DtypeId, typename HitPtr>
 __simt_callee__ inline void BwdSplitKStage3StepDualUb(
     __gm__ typename ProdTraits<DtypeId>::ElemT *gradSrc,
     int64_t gsrcPos,
@@ -307,6 +342,8 @@ __simt_callee__ inline void BwdSplitKStage3StepDualUb(
     uint32_t localTid,
     typename ProdTraits<DtypeId>::AccT val,
     typename ProdTraits<DtypeId>::AccT pref,
+    HitPtr hit,
+    int64_t hitStride,
     __ubuf__ typename ProdTraits<DtypeId>::AccT *ubSuff,
     __ubuf__ const typename ProdTraits<DtypeId>::AccT *ubGoPref)
 {
@@ -314,35 +351,10 @@ __simt_callee__ inline void BwdSplitKStage3StepDualUb(
     if (bucket >= 0 && bucket < mLen) {
         const uint64_t sl = static_cast<uint64_t>(bucket) * tpb + localTid;
         const typename Tr::AccT curSuff = ubSuff[sl];
-        Tr::Store(gradSrc + gsrcPos, Tr::Mul(ubGoPref[sl], Tr::Mul(pref, curSuff)));
-        ubSuff[sl] = Tr::Mul(curSuff, val);
-    }
-}
-
-template <int32_t DtypeId>
-__simt_callee__ inline void BwdSplitKStage3StepDualUbWithHit(
-    __gm__ typename ProdTraits<DtypeId>::ElemT *gradSrc,
-    int64_t gsrcPos,
-    int64_t bucket,
-    int64_t mLen,
-    uint32_t tpb,
-    uint32_t localTid,
-    typename ProdTraits<DtypeId>::AccT val,
-    typename ProdTraits<DtypeId>::AccT pref,
-    uint8_t bucketHit,
-    __ubuf__ typename ProdTraits<DtypeId>::AccT *ubSuff,
-    __ubuf__ const typename ProdTraits<DtypeId>::AccT *ubGoPref)
-{
-    using Tr = ProdTraits<DtypeId>;
-    if (bucket >= 0 && bucket < mLen) {
-        const uint64_t sl = static_cast<uint64_t>(bucket) * tpb + localTid;
-        const typename Tr::AccT curSuff = ubSuff[sl];
-        const uint8_t currentHit = UpdateHitState<DtypeId>(0U, val);
-        const bool currentIsZero = HasAnyZeros(currentHit);
-        const bool zeroGrad = HasMultipleZeros(bucketHit) ||
-                              (HasAnyZeros(bucketHit) && !currentIsZero);
-        const typename Tr::AccT grad = zeroGrad ? Tr::Zero()
-                                                : Tr::Mul(ubGoPref[sl], Tr::Mul(pref, curSuff));
+        typename Tr::AccT grad = Tr::Mul(ubGoPref[sl], Tr::Mul(pref, curSuff));
+        if (IsNanGradient<DtypeId>(grad) && ZeroGradSrc<DtypeId>(hit[bucket * hitStride], val)) {
+            grad = Tr::Zero();
+        }
         Tr::Store(gradSrc + gsrcPos, grad);
         ubSuff[sl] = Tr::Mul(curSuff, val);
     }
@@ -390,11 +402,10 @@ __simt_callee__ inline void BwdSplitKStage3DualUb(
         const AccT p0 = ReadPrefix<DtypeId>(gradSrc, gsrcPos, prefixFp32Ws, flatSliceBase + k, useFp32Ws);
         const AccT p1 = ReadPrefix<DtypeId>(gradSrc, gsrcPos - tPtr->gradSrcDimStride, prefixFp32Ws,
                                             flatSliceBase + k - 1, useFp32Ws);
-        const uint8_t h0 = (b0 >= 0 && b0 < mLen) ? chunkHit[w.chunkBase + b0 * sLen + s] : 0U;
-        const uint8_t h1 = (b1 >= 0 && b1 < mLen) ? chunkHit[w.chunkBase + b1 * sLen + s] : 0U;
-        BwdSplitKStage3StepDualUbWithHit<DtypeId>(gradSrc, gsrcPos, b0, mLen, tpb, localTid, v0, p0, h0, ubSuff, ubGoPref);
-        BwdSplitKStage3StepDualUbWithHit<DtypeId>(gradSrc, gsrcPos - tPtr->gradSrcDimStride, b1, mLen, tpb, localTid,
-                                                  v1, p1, h1, ubSuff, ubGoPref);
+        BwdSplitKStage3StepDualUb<DtypeId>(gradSrc, gsrcPos, b0, mLen, tpb, localTid, v0, p0,
+                                           chunkHit + s, sLen, ubSuff, ubGoPref);
+        BwdSplitKStage3StepDualUb<DtypeId>(gradSrc, gsrcPos - tPtr->gradSrcDimStride, b1, mLen, tpb, localTid,
+                                           v1, p1, chunkHit + s, sLen, ubSuff, ubGoPref);
         idxPos -= 2 * tPtr->idxDimStride;
         srcPos -= 2 * tPtr->srcDimStride;
         gsrcPos -= 2 * tPtr->gradSrcDimStride;
@@ -402,11 +413,8 @@ __simt_callee__ inline void BwdSplitKStage3DualUb(
     if (k >= w.kStart) {
         const AccT pref = ReadPrefix<DtypeId>(gradSrc, gsrcPos, prefixFp32Ws, flatSliceBase + k, useFp32Ws);
         const int64_t bucket = idxPtr[idxPos];
-        const uint8_t bucketHit = (bucket >= 0 && bucket < mLen)
-                                      ? chunkHit[w.chunkBase + bucket * sLen + s]
-                                      : 0U;
-        BwdSplitKStage3StepDualUbWithHit<DtypeId>(gradSrc, gsrcPos, bucket, mLen, tpb, localTid,
-                                                  Tr::Load(src + srcPos), pref, bucketHit, ubSuff, ubGoPref);
+        BwdSplitKStage3StepDualUb<DtypeId>(gradSrc, gsrcPos, bucket, mLen, tpb, localTid,
+                                           Tr::Load(src + srcPos), pref, chunkHit + s, sLen, ubSuff, ubGoPref);
     }
 }
 
@@ -450,12 +458,10 @@ __simt_callee__ inline void BwdSplitKStage3SingleUbOrGm(
             const uint64_t sl = static_cast<uint64_t>(bucket) * tpb + localTid;
             const AccT curSuff = useUb ? ubSuff[sl] : chunkSuff[gmOff];
             const AccT lPref = ReadPrefix<DtypeId>(gradSrc, gsrcPos, prefixFp32Ws, flatSliceBase + k, useFp32Ws);
-            const uint8_t bucketHit = chunkHit[gmOff];
-            const uint8_t currentHit = UpdateHitState<DtypeId>(0U, val);
-            const bool zeroGrad = HasMultipleZeros(bucketHit) ||
-                                  (HasAnyZeros(bucketHit) && HasAnyZeros(currentHit) == false);
-            const AccT grad = zeroGrad ? Tr::Zero()
-                                       : Tr::Mul(chunkGoPref[gmOff], Tr::Mul(lPref, curSuff));
+            AccT grad = Tr::Mul(chunkGoPref[gmOff], Tr::Mul(lPref, curSuff));
+            if (IsNanGradient<DtypeId>(grad) && ZeroGradSrc<DtypeId>(chunkHit[bucket * sLen + s], val)) {
+                grad = Tr::Zero();
+            }
             Tr::Store(gradSrc + gsrcPos, grad);
             if (useUb) {
                 ubSuff[sl] = Tr::Mul(curSuff, val);
